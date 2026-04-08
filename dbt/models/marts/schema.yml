@@ -1,0 +1,52 @@
+version: 2
+
+models:
+  - name: fct_energy_consumption
+    description: >
+      Minute-level energy consumption fact table with all metrics and derived fields.
+      Partitioned by date (month granularity), clustered by consumption_period and hour.
+    columns:
+      - name: datetime
+        description: Measurement timestamp
+        tests:
+          - not_null
+      - name: date
+        description: Date of measurement
+      - name: consumption_period
+        description: "Peak (17-21), Shoulder (7-17), Off-Peak (21-7)"
+      - name: active_energy_wh
+        description: Active energy consumed this minute in watt-hours
+
+  - name: fct_daily_energy
+    description: >
+      Daily aggregated energy table. One row per day with totals, averages, and maximums.
+      Partitioned by date (month granularity), clustered by year and month.
+    columns:
+      - name: date
+        description: Date
+        tests:
+          - not_null
+          - unique
+      - name: total_global_active_power
+        description: Sum of minute-level active power readings (kW-minutes)
+      - name: total_active_energy_wh
+        description: Total active energy consumed that day (Wh)
+      - name: measurement_count
+        description: Number of minutes with valid readings that day
+
+  - name: fct_category_distribution
+    description: >
+      Pre-aggregated category distributions for dashboard tiles.
+      Categories: consumption_period (Peak/Shoulder/Off-Peak),
+      day_type (Weekday/Weekend), sub_meter_channel (Kitchen/Laundry/Climate/Unmetered).
+    columns:
+      - name: category_type
+        description: "Type of category: consumption_period, day_type, or sub_meter_channel"
+        tests:
+          - not_null
+          - accepted_values:
+              values: ['consumption_period', 'day_type', 'sub_meter_channel']
+      - name: category_value
+        description: Value within the category
+        tests:
+          - not_null

@@ -1,0 +1,11 @@
+energy_transform:
+  target: prod
+  outputs:
+    prod:
+      type: bigquery
+      method: service-account
+      project: energy-pipeline
+      dataset: energy_prod
+      location: US
+      threads: 4
+      keyfile: ../keys/my-cred.json

@@ -1,0 +1,28 @@
+version: 2
+
+sources:
+  - name: energy_raw
+    database: awesome-sylph-483909-f5
+    schema: energy_raw
+    tables:
+      - name: raw_household_power
+        description: >
+          Raw household electric power consumption data from UCI ML Repository.
+          ~2M rows of minute-level readings from Dec 2006 to Nov 2010.
+        columns:
+          - name: datetime
+            description: Timestamp of the measurement (UTC)
+          - name: Global_active_power
+            description: Household global minute-averaged active power (kilowatt)
+          - name: Global_reactive_power
+            description: Household global minute-averaged reactive power (kilowatt)
+          - name: Voltage
+            description: Minute-averaged voltage (volt)
+          - name: Global_intensity
+            description: Household global minute-averaged current intensity (ampere)
+          - name: Sub_metering_1
+            description: "Kitchen sub-meter: dishwasher, oven, microwave (watt-hour)"
+          - name: Sub_metering_2
+            description: "Laundry sub-meter: washing machine, dryer, fridge, light (watt-hour)"
+          - name: Sub_metering_3
+            description: "Climate sub-meter: water heater, air conditioner (watt-hour)"

@@ -1,0 +1,11 @@
+keys/
+kestra/.env
+venv/
+__pycache__/
+*.pyc
+dbt/target/
+dbt/dbt_packages/
+dbt/logs/
+.terraform/
+*.tfstate
+*.tfstate.backup

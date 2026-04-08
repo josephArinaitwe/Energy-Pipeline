@@ -1,0 +1,24 @@
+version: 2
+
+models:
+  - name: stg_household_power
+    description: >
+      Staging model for household power consumption.
+      Cleans raw data, adds derived temporal fields (date, hour, day_name, month, year),
+      weekend flag, consumption period classification, and unmetered consumption calculation.
+    columns:
+      - name: datetime
+        description: Measurement timestamp
+        tests:
+          - not_null
+      - name: global_active_power
+        description: Minute-averaged active power (kW)
+      - name: voltage
+        description: Minute-averaged voltage (V)
+      - name: consumption_period
+        description: "Time-of-day classification: Peak (17-21), Shoulder (7-17), Off-Peak (21-7)"
+        tests:
+          - accepted_values:
+              values: ['Peak', 'Shoulder', 'Off-Peak']
+      - name: weekend_flag
+        description: True if Saturday or Sunday
