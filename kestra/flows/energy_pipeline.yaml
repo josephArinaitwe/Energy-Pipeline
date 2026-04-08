@@ -101,7 +101,7 @@ tasks:
       CREATE OR REPLACE TABLE `{project}.{dataset}.raw_household_power`
       AS
       SELECT
-        PARSE_TIMESTAMP('%Y-%m-%d %H:%M:%S', datetime) AS datetime,
+        datetime,
         SAFE_CAST(Global_active_power AS FLOAT64) AS Global_active_power,
         SAFE_CAST(Global_reactive_power AS FLOAT64) AS Global_reactive_power,
         SAFE_CAST(Voltage AS FLOAT64) AS Voltage,
