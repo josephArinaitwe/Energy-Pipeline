@@ -1,347 +1,257 @@
-id: energy_pipeline
-namespace: energy
+# Household Energy Consumption Analytics Pipeline
 
-description: |
-  End-to-end batch pipeline for Household Energy Consumption data.
-  1. Downloads UCI dataset → cleans → uploads CSV to GCS data lake
-  2. Creates raw BigQuery table from GCS
-  3. Runs dbt transformations (staging + mart models)
-  Pipeline is designed to run once for initial load, then scheduled for updates.
+An end-to-end batch data pipeline that ingests household electricity consumption data into a cloud data lake, transforms it with dbt into analytics-ready models in BigQuery, and powers a Looker Studio dashboard revealing energy usage patterns.
 
-variables:
-  gcs_bucket: "energy-data-lake-awesome-sylph-483909-f5"
-  gcp_project: "awesome-sylph-483909-f5"
-  bq_dataset_raw: "energy_raw"
-  bq_dataset_prod: "energy_prod"
+## Problem Description
 
-tasks:
-  - id: ingest_to_gcs_and_bigquery
-    type: io.kestra.plugin.scripts.python.Script
-    description: Download UCI dataset, clean it, upload CSV to GCS, create raw BQ table
-    taskRunner:
-      type: io.kestra.plugin.scripts.runner.docker.Docker
-    containerImage: python:3.11-slim
-    inputFiles:
-      gcp-creds.json: "{{ secret('GCP_CREDS') }}"
-    env:
-      GOOGLE_APPLICATION_CREDENTIALS: "{{ workingDir }}/gcp-creds.json"
-    beforeCommands:
-      - pip install -q requests pandas google-cloud-storage google-cloud-bigquery pyarrow db-dtypes
-    script: |
-      import io
-      import os
-      import tempfile
-      import zipfile
+Raw smart-meter power consumption data is difficult to use directly for analytics because it is **high-frequency** (~2 million minute-level readings), **large-volume**, and **not modeled for reporting**. Analysts need aggregated, categorized, and time-enriched data to answer questions like:
 
-      import pandas as pd
-      import requests
-      from google.cloud import bigquery, storage
+- *How does energy consumption vary across Peak, Shoulder, and Off-Peak hours?*
+- *What are the daily/monthly consumption trends over 4 years?*
+- *How is energy distributed across kitchen, laundry, climate, and unmetered loads?*
+- *Does weekend usage differ from weekday usage?*
 
-      DATASET_URL = (
-          "https://archive.ics.uci.edu/static/public/235/"
-          "individual+household+electric+power+consumption.zip"
-      )
+This project solves this by building a **batch data pipeline** that:
+1. Ingests the raw UCI dataset into a **GCS data lake**
+2. Loads raw data into **BigQuery** (raw layer)
+3. Transforms data with **dbt** into staging and mart layers (clean, categorized, aggregated)
+4. Powers a **Looker Studio dashboard** with pre-computed metrics
 
-      bucket_name = "{{ vars.gcs_bucket }}"
-      project = "{{ vars.gcp_project }}"
-      dataset = "{{ vars.bq_dataset_raw }}"
+## Architecture
 
-      # --- Download & extract ---
-      print("Downloading dataset from UCI...")
-      response = requests.get(DATASET_URL, timeout=300)
-      response.raise_for_status()
-      print(f"Downloaded {len(response.content) / 1024 / 1024:.1f} MB")
+```
+┌───────────────┐     ┌───────────────┐     ┌───────────────┐     ┌───────────────┐     ┌───────────────┐
+│  UCI Dataset  │────▶│  GCS Bucket   │────▶│  BigQuery     │────▶│  dbt Models   │────▶│ Looker Studio │
+│  (ZIP/CSV)    │     │  (Data Lake)  │     │  (Raw Layer)  │     │  (Stg + Mart) │     │  Dashboard    │
+└───────────────┘     └───────────────┘     └───────────────┘     └───────────────┘     └───────────────┘
+                                │                                          │
+                                └──────────── Kestra Orchestration ────────┘
 
-      with zipfile.ZipFile(io.BytesIO(response.content)) as zf:
-          txt_name = [n for n in zf.namelist() if n.endswith(".txt")][0]
-          with zf.open(txt_name) as f:
-              df = pd.read_csv(f, sep=";", na_values=["?"], low_memory=False)
+Infrastructure provisioned with Terraform (IaC)
+```
 
-      print(f"Loaded {len(df):,} rows")
+## Technologies
 
-      # --- Clean ---
-      df["datetime"] = pd.to_datetime(
-          df["Date"] + " " + df["Time"],
-          format="%d/%m/%Y %H:%M:%S",
-          errors="coerce"
-      )
-      df = df.drop(columns=["Date", "Time"])
-      measurement_cols = [
-          "Global_active_power", "Global_reactive_power", "Voltage",
-          "Global_intensity", "Sub_metering_1", "Sub_metering_2", "Sub_metering_3"
-      ]
-      df = df.dropna(subset=measurement_cols, how="all")
-      df = df[["datetime"] + measurement_cols]
-      print(f"Cleaned to {len(df):,} rows")
+| Component              | Technology                 |
+|------------------------|----------------------------|
+| Cloud                  | Google Cloud Platform (GCP)|
+| Infrastructure as Code | Terraform                  |
+| Data Lake              | Google Cloud Storage (GCS) |
+| Workflow Orchestration | Kestra                     |
+| Data Warehouse         | BigQuery                   |
+| Transformations        | dbt (dbt-bigquery)         |
+| Dashboard              | Looker Studio              |
 
-      # --- Upload CSV to GCS ---
-      with tempfile.NamedTemporaryFile(suffix=".csv", delete=False) as tmp:
-          df.to_csv(tmp.name, index=False)
-          client = storage.Client()
-          bucket = client.bucket(bucket_name)
-          blob = bucket.blob("raw/household_power_consumption.csv")
-          blob.upload_from_filename(tmp.name, content_type="text/csv")
-          os.unlink(tmp.name)
-      print(f"Uploaded to gs://{bucket_name}/raw/household_power_consumption.csv")
+## Dataset
 
-      # --- Create BigQuery tables ---
-      bq_client = bigquery.Client(project=project)
+**Individual Household Electric Power Consumption** — UCI Machine Learning Repository
 
-      ext_sql = f"""
-      CREATE OR REPLACE EXTERNAL TABLE `{project}.{dataset}.raw_household_power_ext`
-      OPTIONS (
-        format = 'CSV',
-        uris = ['gs://{bucket_name}/raw/household_power_consumption.csv'],
-        skip_leading_rows = 1
-      );
-      """
-      bq_client.query(ext_sql).result()
-      print("Created external table")
+- **Source**: https://archive.ics.uci.edu/dataset/235/individual+household+electric+power+consumption
+- **Size**: ~2,075,259 rows (minute-level readings)
+- **Period**: December 2006 – November 2010 (47 months)
+- **Location**: Sceaux, France (7km from Paris)
+- **License**: CC BY 4.0
 
-      mat_sql = f"""
-      CREATE OR REPLACE TABLE `{project}.{dataset}.raw_household_power`
-      AS
-      SELECT
-        PARSE_TIMESTAMP('%Y-%m-%d %H:%M:%S', datetime) AS datetime,
-        SAFE_CAST(Global_active_power AS FLOAT64) AS Global_active_power,
-        SAFE_CAST(Global_reactive_power AS FLOAT64) AS Global_reactive_power,
-        SAFE_CAST(Voltage AS FLOAT64) AS Voltage,
-        SAFE_CAST(Global_intensity AS FLOAT64) AS Global_intensity,
-        SAFE_CAST(Sub_metering_1 AS FLOAT64) AS Sub_metering_1,
-        SAFE_CAST(Sub_metering_2 AS FLOAT64) AS Sub_metering_2,
-        SAFE_CAST(Sub_metering_3 AS FLOAT64) AS Sub_metering_3
-      FROM `{project}.{dataset}.raw_household_power_ext`;
-      """
-      bq_client.query(mat_sql).result()
+| Column | Description |
+|--------|-------------|
+| Date | Date (dd/mm/yyyy) |
+| Time | Time (hh:mm:ss) |
+| Global_active_power | Household active power (kilowatt) |
+| Global_reactive_power | Household reactive power (kilowatt) |
+| Voltage | Minute-averaged voltage (volt) |
+| Global_intensity | Current intensity (ampere) |
+| Sub_metering_1 | Kitchen: dishwasher, oven, microwave (watt-hour) |
+| Sub_metering_2 | Laundry: washer, dryer, fridge, light (watt-hour) |
+| Sub_metering_3 | Climate: water heater, air conditioner (watt-hour) |
 
-      result = bq_client.query(
-          f"SELECT COUNT(*) AS total FROM `{project}.{dataset}.raw_household_power`"
-      ).result()
-      for row in result:
-          print(f"Raw table: {row.total:,} rows")
+## Data Model
 
-  - id: dbt_transform
-    type: io.kestra.plugin.scripts.python.Script
-    description: Run dbt to build staging and mart models in BigQuery
-    taskRunner:
-      type: io.kestra.plugin.scripts.runner.docker.Docker
-    containerImage: python:3.11-slim
-    inputFiles:
-      gcp-creds.json: "{{ secret('GCP_CREDS') }}"
-      dbt_project.yml: |
-        name: energy_transform
-        version: "1.0.0"
-        config-version: 2
-        profile: energy_transform
-        model-paths: ["models"]
-        analysis-paths: ["analyses"]
-        test-paths: ["tests"]
-        seed-paths: ["seeds"]
-        macro-paths: ["macros"]
-        snapshot-paths: ["snapshots"]
-        clean-targets: ["target", "dbt_packages"]
+### Raw Layer (`energy_raw.raw_household_power`)
+Raw source data as ingested — timestamp + 7 measurement columns.
 
-      profiles.yml: |
-        energy_transform:
-          target: prod
-          outputs:
-            prod:
-              type: bigquery
-              method: service-account
-              project: {{ vars.gcp_project }}
-              dataset: {{ vars.bq_dataset_prod }}
-              location: US
-              threads: 4
-              keyfile: /tmp/gcp-creds.json
+### Staging Layer (`energy_prod.stg_household_power`)
+Cleaned and enriched view:
+- Type-cast all columns
+- Add derived fields: `date`, `hour`, `day_name`, `month`, `year`
+- Add `weekend_flag` (Saturday/Sunday)
+- Add `consumption_period`: **Peak** (17:00–21:00), **Shoulder** (07:00–17:00), **Off-Peak** (21:00–07:00)
+- Calculate `unmetered_consumption_wh` (active energy not captured by sub-meters)
 
-      packages.yml: |
-        packages:
-          - package: dbt-labs/dbt_utils
-            version: [">=1.0.0", "<2.0.0"]
+### Mart Layer
 
-      models/staging/sources.yml: |
-        version: 2
-        sources:
-          - name: energy_raw
-            database: {{ vars.gcp_project }}
-            schema: {{ vars.bq_dataset_raw }}
-            tables:
-              - name: raw_household_power
+| Table | Description | Partitioning | Clustering |
+|-------|-------------|-------------|------------|
+| `fct_energy_consumption` | Minute-level metrics with all derived fields | By `date` (monthly) | `consumption_period`, `hour` |
+| `fct_daily_energy` | Daily aggregates: totals, averages, max | By `date` (monthly) | `year`, `month` |
+| `fct_category_distribution` | Pre-aggregated by consumption period, day type, sub-meter channel | — | `category_type`, `category_value` |
 
-      models/staging/stg_household_power.sql: |
-        {{ '{{' }} config(materialized='view') {{ '}}' }}
+### Partitioning & Clustering Rationale
 
-        with source as (
-            select * from {{ '{{' }} source('energy_raw', 'raw_household_power') {{ '}}' }}
-        ),
-        cleaned as (
-            select
-                datetime,
-                cast(Global_active_power as float64) as global_active_power,
-                cast(Global_reactive_power as float64) as global_reactive_power,
-                cast(Voltage as float64) as voltage,
-                cast(Global_intensity as float64) as global_intensity,
-                cast(Sub_metering_1 as float64) as sub_metering_1,
-                cast(Sub_metering_2 as float64) as sub_metering_2,
-                cast(Sub_metering_3 as float64) as sub_metering_3,
-                date(datetime) as date,
-                extract(hour from datetime) as hour,
-                format_date('%A', date(datetime)) as day_name,
-                extract(month from datetime) as month,
-                extract(year from datetime) as year,
-                case
-                    when extract(dayofweek from datetime) in (1, 7) then true
-                    else false
-                end as weekend_flag,
-                case
-                    when extract(hour from datetime) >= 17 and extract(hour from datetime) < 21 then 'Peak'
-                    when extract(hour from datetime) >= 7 and extract(hour from datetime) < 17 then 'Shoulder'
-                    else 'Off-Peak'
-                end as consumption_period,
-                (Global_active_power * 1000.0 / 60.0)
-                    - coalesce(Sub_metering_1, 0)
-                    - coalesce(Sub_metering_2, 0)
-                    - coalesce(Sub_metering_3, 0)
-                as unmetered_consumption_wh
-            from source
-            where datetime is not null
-        )
-        select * from cleaned
+**Partitioning by date (monthly granularity)**:
+- Dashboard queries always filter by date range (e.g., "2009 data", "last 6 months")
+- Monthly partitions reduce the ~2M rows scanned to only relevant months
+- Estimated cost reduction: 75-90% for typical date-filtered queries
 
-      models/marts/fct_energy_consumption.sql: |
-        {{ '{{' }} config(
-            materialized='table',
-            partition_by={"field": "date", "data_type": "date", "granularity": "month"},
-            cluster_by=["consumption_period", "hour"]
-        ) {{ '}}' }}
+**Clustering choices**:
+- `fct_energy_consumption`: Clustered by `consumption_period` + `hour` because the dashboard groups/filters by time-of-day category and hour for pattern analysis
+- `fct_daily_energy`: Clustered by `year` + `month` for efficient time-series aggregation
+- `fct_category_distribution`: Clustered by `category_type` + `category_value` for fast categorical lookups
 
-        select
-            datetime, date, year, month, hour, day_name, weekend_flag, consumption_period,
-            global_active_power, global_reactive_power, voltage, global_intensity,
-            sub_metering_1, sub_metering_2, sub_metering_3, unmetered_consumption_wh,
-            coalesce(sub_metering_1, 0) + coalesce(sub_metering_2, 0) + coalesce(sub_metering_3, 0) as total_sub_metering_wh,
-            global_active_power * 1000.0 / 60.0 as active_energy_wh
-        from {{ '{{' }} ref('stg_household_power') {{ '}}' }}
+## Project Structure
 
-      models/marts/fct_daily_energy.sql: |
-        {{ '{{' }} config(
-            materialized='table',
-            partition_by={"field": "date", "data_type": "date", "granularity": "month"},
-            cluster_by=["year", "month"]
-        ) {{ '}}' }}
+```
+energy-pipeline/
+├── README.md
+├── requirements.txt
+├── Makefile
+├── terraform/
+│   ├── main.tf                                 # GCS bucket + 2 BQ datasets
+│   ├── variables.tf
+│   └── outputs.tf
+├── scripts/
+│   └── ingest.py                               # Download → clean → GCS → raw BQ table
+├── kestra/
+│   ├── docker-compose.yml                      # Kestra server
+│   └── flows/
+│       └── energy_pipeline.yaml                # 2-task DAG (ingest + dbt)
+└── dbt/
+    ├── dbt_project.yml
+    ├── profiles.yml
+    ├── packages.yml
+    └── models/
+        ├── staging/
+        │   ├── sources.yml                     # Raw source definition
+        │   ├── schema.yml                      # Staging tests
+        │   └── stg_household_power.sql         # Staging view
+        └── marts/
+            ├── schema.yml                      # Mart tests
+            ├── fct_energy_consumption.sql      # Minute-level facts
+            ├── fct_daily_energy.sql            # Daily aggregates
+            └── fct_category_distribution.sql   # Category breakdowns
+```
 
-        select
-            date,
-            min(year) as year,
-            min(month) as month,
-            min(day_name) as day_name,
-            min(weekend_flag) as weekend_flag,
-            round(sum(global_active_power), 2) as total_global_active_power,
-            round(avg(global_active_power), 4) as avg_global_active_power,
-            round(max(global_active_power), 4) as max_global_active_power,
-            round(avg(voltage), 2) as avg_voltage,
-            round(avg(global_intensity), 2) as avg_intensity,
-            round(sum(coalesce(sub_metering_1, 0)), 2) as total_sub_metering_1,
-            round(sum(coalesce(sub_metering_2, 0)), 2) as total_sub_metering_2,
-            round(sum(coalesce(sub_metering_3, 0)), 2) as total_sub_metering_3,
-            round(sum(coalesce(sub_metering_1, 0) + coalesce(sub_metering_2, 0) + coalesce(sub_metering_3, 0)), 2) as total_sub_metering_all,
-            round(sum(global_active_power * 1000.0 / 60.0), 2) as total_active_energy_wh,
-            round(sum(unmetered_consumption_wh), 2) as total_unmetered_wh,
-            count(*) as measurement_count
-        from {{ '{{' }} ref('stg_household_power') {{ '}}' }}
-        group by date
+## Prerequisites
 
-      models/marts/fct_category_distribution.sql: |
-        {{ '{{' }} config(
-            materialized='table',
-            cluster_by=["category_type", "category_value"]
-        ) {{ '}}' }}
+1. **GCP Account** with billing enabled
+2. **Service Account** with roles: `Storage Admin`, `BigQuery Admin`
+3. **Service Account Key** (JSON) saved as `keys/my-cred.json`
+4. **Terraform** installed
+5. **Docker** and **Docker Compose** (for Kestra)
+6. **Python 3.11+** with pip
 
-        with by_consumption_period as (
-            select
-                'consumption_period' as category_type,
-                consumption_period as category_value,
-                count(*) as measurement_count,
-                round(sum(global_active_power), 2) as total_active_power_kw,
-                round(avg(global_active_power), 4) as avg_active_power_kw,
-                round(sum(global_active_power * 1000.0 / 60.0), 2) as total_energy_wh,
-                round(avg(voltage), 2) as avg_voltage,
-                round(avg(global_intensity), 2) as avg_intensity
-            from {{ '{{' }} ref('stg_household_power') {{ '}}' }}
-            group by consumption_period
-        ),
-        by_day_type as (
-            select
-                'day_type' as category_type,
-                case when weekend_flag then 'Weekend' else 'Weekday' end as category_value,
-                count(*) as measurement_count,
-                round(sum(global_active_power), 2) as total_active_power_kw,
-                round(avg(global_active_power), 4) as avg_active_power_kw,
-                round(sum(global_active_power * 1000.0 / 60.0), 2) as total_energy_wh,
-                round(avg(voltage), 2) as avg_voltage,
-                round(avg(global_intensity), 2) as avg_intensity
-            from {{ '{{' }} ref('stg_household_power') {{ '}}' }}
-            group by weekend_flag
-        ),
-        by_sub_meter as (
-            select
-                category_type, category_value,
-                count(*) as measurement_count,
-                cast(null as float64) as total_active_power_kw,
-                cast(null as float64) as avg_active_power_kw,
-                round(sum(energy_wh), 2) as total_energy_wh,
-                cast(null as float64) as avg_voltage,
-                cast(null as float64) as avg_intensity
-            from {{ '{{' }} ref('stg_household_power') {{ '}}' }}
-            cross join unnest([
-                struct('sub_meter_channel' as category_type, 'Kitchen' as category_value, sub_metering_1 as energy_wh),
-                struct('sub_meter_channel', 'Laundry', sub_metering_2),
-                struct('sub_meter_channel', 'Climate', sub_metering_3),
-                struct('sub_meter_channel', 'Unmetered', unmetered_consumption_wh)
-            ])
-            group by category_type, category_value
-        )
-        select * from by_consumption_period
-        union all
-        select * from by_day_type
-        union all
-        select * from by_sub_meter
+## Setup & Reproduction
 
-    env:
-      GOOGLE_APPLICATION_CREDENTIALS: /tmp/gcp-creds.json
-    beforeCommands:
-      - cp {{ workingDir }}/gcp-creds.json /tmp/gcp-creds.json
-      - pip install -q dbt-core dbt-bigquery
-      - cd {{ workingDir }} && dbt deps
-    script: |
-      import subprocess
-      import sys
-      import os
+### Step 1: Clone and Configure
 
-      os.chdir("{{ workingDir }}")
-      result = subprocess.run(
-          ["dbt", "run", "--profiles-dir", ".", "--project-dir", "."],
-          capture_output=True, text=True
-      )
-      print(result.stdout)
-      if result.returncode != 0:
-          print(result.stderr, file=sys.stderr)
-          sys.exit(result.returncode)
+```bash
+cd energy-pipeline
 
-      # Run tests
-      result = subprocess.run(
-          ["dbt", "test", "--profiles-dir", ".", "--project-dir", "."],
-          capture_output=True, text=True
-      )
-      print(result.stdout)
-      if result.returncode != 0:
-          print(result.stderr, file=sys.stderr)
-          sys.exit(result.returncode)
+# Place your GCP service account key
+mkdir -p keys
+cp /path/to/your/service-account-key.json keys/my-cred.json
 
-      print("dbt run + test completed successfully!")
+# Install Python dependencies
+pip install -r requirements.txt
+```
 
-pluginDefaults:
-  - type: io.kestra.plugin.gcp
-    values:
-      projectId: "{{ vars.gcp_project }}"
-      serviceAccount: "{{ secret('GCP_CREDS') }}"
+Update `terraform/variables.tf` with your GCP project ID and bucket name.
+Update `dbt/profiles.yml` with your GCP project ID and keyfile path.
+
+### Step 2: Provision Infrastructure with Terraform
+
+```bash
+cd terraform
+terraform init
+terraform plan
+terraform apply
+cd ..
+```
+
+This creates:
+- GCS bucket: `energy-data-lake-<your-project-id>`
+- BigQuery datasets: `energy_raw` and `energy_prod`
+
+### Step 3: Run the Pipeline
+
+#### Option A: Kestra (Recommended — Full Orchestration)
+
+```bash
+# Start Kestra
+cd kestra
+docker compose up -d
+cd ..
+```
+
+1. Open Kestra UI at **http://localhost:8080**
+2. Go to **Secrets** → add `GCP_CREDS` with your service account JSON content
+3. Upload the flow from `kestra/flows/energy_pipeline.yaml`
+4. Click **Execute** — no inputs needed
+
+The flow runs 2 tasks sequentially:
+1. **ingest_to_gcs_and_bigquery** — Downloads UCI ZIP → cleans → uploads CSV to GCS → creates raw BQ table
+2. **dbt_transform** — Installs dbt, runs all models (staging + 3 marts), runs tests
+
+#### Option B: Standalone (Manual)
+
+```bash
+export GOOGLE_APPLICATION_CREDENTIALS="keys/my-cred.json"
+
+# 1. Ingest raw data
+make ingest
+
+# 2. Run dbt transformations
+make dbt-run
+
+# 3. Run dbt tests
+make dbt-test
+
+# Or all at once:
+make pipeline
+```
+
+### Step 4: Build the Dashboard
+
+1. Open [Looker Studio](https://lookerstudio.google.com/)
+2. Click **Create** → **Data Source** → **BigQuery**
+3. Connect to your project → `energy_prod` dataset
+
+#### Tile 1: Energy Distribution by Consumption Period (Pie/Bar Chart)
+- **Data source**: `fct_category_distribution`
+- **Filter**: `category_type` = `consumption_period`
+- **Dimension**: `category_value` (Peak / Shoulder / Off-Peak)
+- **Metric**: `total_energy_wh`
+- **Title**: "Energy Consumption by Time-of-Day Period"
+
+#### Tile 2: Daily Energy Consumption Over Time (Time Series)
+- **Data source**: `fct_daily_energy`
+- **Dimension**: `date`
+- **Metric**: `total_active_energy_wh`
+- **Title**: "Daily Household Energy Consumption (2006–2010)"
+
+#### Bonus Tiles (optional):
+- **Sub-meter breakdown**: Use `fct_category_distribution` where `category_type = 'sub_meter_channel'` → Stacked bar showing Kitchen vs Laundry vs Climate vs Unmetered
+- **Weekday vs Weekend**: Use `fct_category_distribution` where `category_type = 'day_type'` → Comparison bar chart
+
+## dbt Lineage
+
+```
+raw_household_power (source)
+    └── stg_household_power (staging view)
+            ├── fct_energy_consumption (minute-level facts)
+            ├── fct_daily_energy (daily aggregates)
+            └── fct_category_distribution (categorical breakdowns)
+```
+
+## Cleanup
+
+```bash
+# Destroy cloud infrastructure
+cd terraform
+terraform destroy
+cd ..
+
+# Stop Kestra
+cd kestra
+docker compose down -v
+cd ..
+```
