@@ -168,10 +168,10 @@ tasks:
               - name: raw_household_power
 
       models/staging/stg_household_power.sql: |
-        {{ '{{' }} config(materialized='view') {{ '}}' }}
+        {% verbatim %}{{ config(materialized='view') }}
 
         with source as (
-            select * from {{ '{{' }} source('energy_raw', 'raw_household_power') {{ '}}' }}
+            select * from {{ source('energy_raw', 'raw_household_power') }}
         ),
         cleaned as (
             select
@@ -205,14 +205,14 @@ tasks:
             from source
             where datetime is not null
         )
-        select * from cleaned
+        select * from cleaned{% endverbatim %}
 
       models/marts/fct_energy_consumption.sql: |
-        {{ '{{' }} config(
+        {% verbatim %}{{ config(
             materialized='table',
             partition_by={"field": "date", "data_type": "date", "granularity": "month"},
             cluster_by=["consumption_period", "hour"]
-        ) {{ '}}' }}
+        ) }}
 
         select
             datetime, date, year, month, hour, day_name, weekend_flag, consumption_period,
@@ -220,14 +220,14 @@ tasks:
             sub_metering_1, sub_metering_2, sub_metering_3, unmetered_consumption_wh,
             coalesce(sub_metering_1, 0) + coalesce(sub_metering_2, 0) + coalesce(sub_metering_3, 0) as total_sub_metering_wh,
             global_active_power * 1000.0 / 60.0 as active_energy_wh
-        from {{ '{{' }} ref('stg_household_power') {{ '}}' }}
+        from {{ ref('stg_household_power') }}{% endverbatim %}
 
       models/marts/fct_daily_energy.sql: |
-        {{ '{{' }} config(
+        {% verbatim %}{{ config(
             materialized='table',
             partition_by={"field": "date", "data_type": "date", "granularity": "month"},
             cluster_by=["year", "month"]
-        ) {{ '}}' }}
+        ) }}
 
         select
             date,
@@ -247,14 +247,14 @@ tasks:
             round(sum(global_active_power * 1000.0 / 60.0), 2) as total_active_energy_wh,
             round(sum(unmetered_consumption_wh), 2) as total_unmetered_wh,
             count(*) as measurement_count
-        from {{ '{{' }} ref('stg_household_power') {{ '}}' }}
-        group by date
+        from {{ ref('stg_household_power') }}
+        group by date{% endverbatim %}
 
       models/marts/fct_category_distribution.sql: |
-        {{ '{{' }} config(
+        {% verbatim %}{{ config(
             materialized='table',
             cluster_by=["category_type", "category_value"]
-        ) {{ '}}' }}
+        ) }}
 
         with by_consumption_period as (
             select
@@ -266,7 +266,7 @@ tasks:
                 round(sum(global_active_power * 1000.0 / 60.0), 2) as total_energy_wh,
                 round(avg(voltage), 2) as avg_voltage,
                 round(avg(global_intensity), 2) as avg_intensity
-            from {{ '{{' }} ref('stg_household_power') {{ '}}' }}
+            from {{ ref('stg_household_power') }}
             group by consumption_period
         ),
         by_day_type as (
@@ -279,7 +279,7 @@ tasks:
                 round(sum(global_active_power * 1000.0 / 60.0), 2) as total_energy_wh,
                 round(avg(voltage), 2) as avg_voltage,
                 round(avg(global_intensity), 2) as avg_intensity
-            from {{ '{{' }} ref('stg_household_power') {{ '}}' }}
+            from {{ ref('stg_household_power') }}
             group by weekend_flag
         ),
         by_sub_meter as (
@@ -291,7 +291,7 @@ tasks:
                 round(sum(energy_wh), 2) as total_energy_wh,
                 cast(null as float64) as avg_voltage,
                 cast(null as float64) as avg_intensity
-            from {{ '{{' }} ref('stg_household_power') {{ '}}' }}
+            from {{ ref('stg_household_power') }}
             cross join unnest([
                 struct('sub_meter_channel' as category_type, 'Kitchen' as category_value, sub_metering_1 as energy_wh),
                 struct('sub_meter_channel', 'Laundry', sub_metering_2),
@@ -304,7 +304,7 @@ tasks:
         union all
         select * from by_day_type
         union all
-        select * from by_sub_meter
+        select * from by_sub_meter{% endverbatim %}
 
     beforeCommands:
       - cp {{ workingDir }}/gcp-creds.json /tmp/gcp-creds.json
