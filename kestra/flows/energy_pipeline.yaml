@@ -9,8 +9,8 @@ description: |
   Pipeline is designed to run once for initial load, then scheduled for updates.
 
 variables:
-  gcs_bucket: "energy-data-lake-awesome-sylph-483909-f5"
-  gcp_project: "awesome-sylph-483909-f5"
+  gcs_bucket: "energy-data-lake-energy-pipeline"
+  gcp_project: "energy-pipeline"
   bq_dataset_raw: "energy_raw"
   bq_dataset_prod: "energy_prod"
 
@@ -23,10 +23,9 @@ tasks:
     containerImage: python:3.11-slim
     inputFiles:
       gcp-creds.json: "{{ secret('GCP_CREDS') }}"
-    env:
-      GOOGLE_APPLICATION_CREDENTIALS: "{{ workingDir }}/gcp-creds.json"
     beforeCommands:
       - pip install -q requests pandas google-cloud-storage google-cloud-bigquery pyarrow db-dtypes
+      - export GOOGLE_APPLICATION_CREDENTIALS={{ workingDir }}/gcp-creds.json
     script: |
       import io
       import os
@@ -307,10 +306,9 @@ tasks:
         union all
         select * from by_sub_meter
 
-    env:
-      GOOGLE_APPLICATION_CREDENTIALS: /tmp/gcp-creds.json
     beforeCommands:
       - cp {{ workingDir }}/gcp-creds.json /tmp/gcp-creds.json
+      - export GOOGLE_APPLICATION_CREDENTIALS=/tmp/gcp-creds.json
       - pip install -q dbt-core dbt-bigquery
       - cd {{ workingDir }} && dbt deps
     script: |
