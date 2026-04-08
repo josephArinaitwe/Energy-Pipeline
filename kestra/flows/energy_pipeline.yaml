@@ -167,145 +167,6 @@ tasks:
             tables:
               - name: raw_household_power
 
-      models/staging/stg_household_power.sql: |
-        {% verbatim %}{{ config(materialized='view') }}
-
-        with source as (
-            select * from {{ source('energy_raw', 'raw_household_power') }}
-        ),
-        cleaned as (
-            select
-                datetime,
-                cast(Global_active_power as float64) as global_active_power,
-                cast(Global_reactive_power as float64) as global_reactive_power,
-                cast(Voltage as float64) as voltage,
-                cast(Global_intensity as float64) as global_intensity,
-                cast(Sub_metering_1 as float64) as sub_metering_1,
-                cast(Sub_metering_2 as float64) as sub_metering_2,
-                cast(Sub_metering_3 as float64) as sub_metering_3,
-                date(datetime) as date,
-                extract(hour from datetime) as hour,
-                format_date('%A', date(datetime)) as day_name,
-                extract(month from datetime) as month,
-                extract(year from datetime) as year,
-                case
-                    when extract(dayofweek from datetime) in (1, 7) then true
-                    else false
-                end as weekend_flag,
-                case
-                    when extract(hour from datetime) >= 17 and extract(hour from datetime) < 21 then 'Peak'
-                    when extract(hour from datetime) >= 7 and extract(hour from datetime) < 17 then 'Shoulder'
-                    else 'Off-Peak'
-                end as consumption_period,
-                (Global_active_power * 1000.0 / 60.0)
-                    - coalesce(Sub_metering_1, 0)
-                    - coalesce(Sub_metering_2, 0)
-                    - coalesce(Sub_metering_3, 0)
-                as unmetered_consumption_wh
-            from source
-            where datetime is not null
-        )
-        select * from cleaned{% endverbatim %}
-
-      models/marts/fct_energy_consumption.sql: |
-        {% verbatim %}{{ config(
-            materialized='table',
-            partition_by={"field": "date", "data_type": "date", "granularity": "month"},
-            cluster_by=["consumption_period", "hour"]
-        ) }}
-
-        select
-            datetime, date, year, month, hour, day_name, weekend_flag, consumption_period,
-            global_active_power, global_reactive_power, voltage, global_intensity,
-            sub_metering_1, sub_metering_2, sub_metering_3, unmetered_consumption_wh,
-            coalesce(sub_metering_1, 0) + coalesce(sub_metering_2, 0) + coalesce(sub_metering_3, 0) as total_sub_metering_wh,
-            global_active_power * 1000.0 / 60.0 as active_energy_wh
-        from {{ ref('stg_household_power') }}{% endverbatim %}
-
-      models/marts/fct_daily_energy.sql: |
-        {% verbatim %}{{ config(
-            materialized='table',
-            partition_by={"field": "date", "data_type": "date", "granularity": "month"},
-            cluster_by=["year", "month"]
-        ) }}
-
-        select
-            date,
-            min(year) as year,
-            min(month) as month,
-            min(day_name) as day_name,
-            min(weekend_flag) as weekend_flag,
-            round(sum(global_active_power), 2) as total_global_active_power,
-            round(avg(global_active_power), 4) as avg_global_active_power,
-            round(max(global_active_power), 4) as max_global_active_power,
-            round(avg(voltage), 2) as avg_voltage,
-            round(avg(global_intensity), 2) as avg_intensity,
-            round(sum(coalesce(sub_metering_1, 0)), 2) as total_sub_metering_1,
-            round(sum(coalesce(sub_metering_2, 0)), 2) as total_sub_metering_2,
-            round(sum(coalesce(sub_metering_3, 0)), 2) as total_sub_metering_3,
-            round(sum(coalesce(sub_metering_1, 0) + coalesce(sub_metering_2, 0) + coalesce(sub_metering_3, 0)), 2) as total_sub_metering_all,
-            round(sum(global_active_power * 1000.0 / 60.0), 2) as total_active_energy_wh,
-            round(sum(unmetered_consumption_wh), 2) as total_unmetered_wh,
-            count(*) as measurement_count
-        from {{ ref('stg_household_power') }}
-        group by date{% endverbatim %}
-
-      models/marts/fct_category_distribution.sql: |
-        {% verbatim %}{{ config(
-            materialized='table',
-            cluster_by=["category_type", "category_value"]
-        ) }}
-
-        with by_consumption_period as (
-            select
-                'consumption_period' as category_type,
-                consumption_period as category_value,
-                count(*) as measurement_count,
-                round(sum(global_active_power), 2) as total_active_power_kw,
-                round(avg(global_active_power), 4) as avg_active_power_kw,
-                round(sum(global_active_power * 1000.0 / 60.0), 2) as total_energy_wh,
-                round(avg(voltage), 2) as avg_voltage,
-                round(avg(global_intensity), 2) as avg_intensity
-            from {{ ref('stg_household_power') }}
-            group by consumption_period
-        ),
-        by_day_type as (
-            select
-                'day_type' as category_type,
-                case when weekend_flag then 'Weekend' else 'Weekday' end as category_value,
-                count(*) as measurement_count,
-                round(sum(global_active_power), 2) as total_active_power_kw,
-                round(avg(global_active_power), 4) as avg_active_power_kw,
-                round(sum(global_active_power * 1000.0 / 60.0), 2) as total_energy_wh,
-                round(avg(voltage), 2) as avg_voltage,
-                round(avg(global_intensity), 2) as avg_intensity
-            from {{ ref('stg_household_power') }}
-            group by weekend_flag
-        ),
-        by_sub_meter as (
-            select
-                category_type, category_value,
-                count(*) as measurement_count,
-                cast(null as float64) as total_active_power_kw,
-                cast(null as float64) as avg_active_power_kw,
-                round(sum(energy_wh), 2) as total_energy_wh,
-                cast(null as float64) as avg_voltage,
-                cast(null as float64) as avg_intensity
-            from {{ ref('stg_household_power') }}
-            cross join unnest([
-                struct('sub_meter_channel' as category_type, 'Kitchen' as category_value, sub_metering_1 as energy_wh),
-                struct('sub_meter_channel', 'Laundry', sub_metering_2),
-                struct('sub_meter_channel', 'Climate', sub_metering_3),
-                struct('sub_meter_channel', 'Unmetered', unmetered_consumption_wh)
-            ])
-            group by category_type, category_value
-        )
-        select * from by_consumption_period
-        union all
-        select * from by_day_type
-        union all
-        select * from by_sub_meter{% endverbatim %}
-
     beforeCommands:
       - cp {{ workingDir }}/gcp-creds.json /tmp/gcp-creds.json
       - export GOOGLE_APPLICATION_CREDENTIALS=/tmp/gcp-creds.json
@@ -315,8 +176,171 @@ tasks:
       import subprocess
       import sys
       import os
+      import pathlib
 
-      os.chdir("{{ workingDir }}")
+      wdir = "{{ workingDir }}"
+      os.chdir(wdir)
+
+      # --- Write dbt SQL model files (avoids Kestra Pebble template conflicts) ---
+      staging_dir = pathlib.Path(wdir) / "models" / "staging"
+      marts_dir = pathlib.Path(wdir) / "models" / "marts"
+      staging_dir.mkdir(parents=True, exist_ok=True)
+      marts_dir.mkdir(parents=True, exist_ok=True)
+
+      # Use variables for Jinja delimiters so Kestra's Pebble engine won't evaluate them
+      L = chr(123) + chr(123)
+      R = chr(125) + chr(125)
+
+      (staging_dir / "stg_household_power.sql").write_text(
+          L + " config(materialized='view') " + R + """
+
+      with source as (
+          select * from """ + L + """ source('energy_raw', 'raw_household_power') """ + R + """
+      ),
+      cleaned as (
+          select
+              datetime,
+              cast(Global_active_power as float64) as global_active_power,
+              cast(Global_reactive_power as float64) as global_reactive_power,
+              cast(Voltage as float64) as voltage,
+              cast(Global_intensity as float64) as global_intensity,
+              cast(Sub_metering_1 as float64) as sub_metering_1,
+              cast(Sub_metering_2 as float64) as sub_metering_2,
+              cast(Sub_metering_3 as float64) as sub_metering_3,
+              date(datetime) as date,
+              extract(hour from datetime) as hour,
+              format_date('%A', date(datetime)) as day_name,
+              extract(month from datetime) as month,
+              extract(year from datetime) as year,
+              case
+                  when extract(dayofweek from datetime) in (1, 7) then true
+                  else false
+              end as weekend_flag,
+              case
+                  when extract(hour from datetime) >= 17 and extract(hour from datetime) < 21 then 'Peak'
+                  when extract(hour from datetime) >= 7 and extract(hour from datetime) < 17 then 'Shoulder'
+                  else 'Off-Peak'
+              end as consumption_period,
+              (Global_active_power * 1000.0 / 60.0)
+                  - coalesce(Sub_metering_1, 0)
+                  - coalesce(Sub_metering_2, 0)
+                  - coalesce(Sub_metering_3, 0)
+              as unmetered_consumption_wh
+          from source
+          where datetime is not null
+      )
+      select * from cleaned
+      """)
+      print("Wrote stg_household_power.sql")
+
+      (marts_dir / "fct_energy_consumption.sql").write_text(
+          L + """ config(
+          materialized='table',
+          partition_by={"field": "date", "data_type": "date", "granularity": "month"},
+          cluster_by=["consumption_period", "hour"]
+      ) """ + R + """
+
+      select
+          datetime, date, year, month, hour, day_name, weekend_flag, consumption_period,
+          global_active_power, global_reactive_power, voltage, global_intensity,
+          sub_metering_1, sub_metering_2, sub_metering_3, unmetered_consumption_wh,
+          coalesce(sub_metering_1, 0) + coalesce(sub_metering_2, 0) + coalesce(sub_metering_3, 0) as total_sub_metering_wh,
+          global_active_power * 1000.0 / 60.0 as active_energy_wh
+      from """ + L + """ ref('stg_household_power') """ + R + "\n"
+      )
+      print("Wrote fct_energy_consumption.sql")
+
+      (marts_dir / "fct_daily_energy.sql").write_text(
+          L + """ config(
+          materialized='table',
+          partition_by={"field": "date", "data_type": "date", "granularity": "month"},
+          cluster_by=["year", "month"]
+      ) """ + R + """
+
+      select
+          date,
+          min(year) as year,
+          min(month) as month,
+          min(day_name) as day_name,
+          min(weekend_flag) as weekend_flag,
+          round(sum(global_active_power), 2) as total_global_active_power,
+          round(avg(global_active_power), 4) as avg_global_active_power,
+          round(max(global_active_power), 4) as max_global_active_power,
+          round(avg(voltage), 2) as avg_voltage,
+          round(avg(global_intensity), 2) as avg_intensity,
+          round(sum(coalesce(sub_metering_1, 0)), 2) as total_sub_metering_1,
+          round(sum(coalesce(sub_metering_2, 0)), 2) as total_sub_metering_2,
+          round(sum(coalesce(sub_metering_3, 0)), 2) as total_sub_metering_3,
+          round(sum(coalesce(sub_metering_1, 0) + coalesce(sub_metering_2, 0) + coalesce(sub_metering_3, 0)), 2) as total_sub_metering_all,
+          round(sum(global_active_power * 1000.0 / 60.0), 2) as total_active_energy_wh,
+          round(sum(unmetered_consumption_wh), 2) as total_unmetered_wh,
+          count(*) as measurement_count
+      from """ + L + """ ref('stg_household_power') """ + R + """
+      group by date
+      """
+      )
+      print("Wrote fct_daily_energy.sql")
+
+      (marts_dir / "fct_category_distribution.sql").write_text(
+          L + """ config(
+          materialized='table',
+          cluster_by=["category_type", "category_value"]
+      ) """ + R + """
+
+      with by_consumption_period as (
+          select
+              'consumption_period' as category_type,
+              consumption_period as category_value,
+              count(*) as measurement_count,
+              round(sum(global_active_power), 2) as total_active_power_kw,
+              round(avg(global_active_power), 4) as avg_active_power_kw,
+              round(sum(global_active_power * 1000.0 / 60.0), 2) as total_energy_wh,
+              round(avg(voltage), 2) as avg_voltage,
+              round(avg(global_intensity), 2) as avg_intensity
+          from """ + L + """ ref('stg_household_power') """ + R + """
+          group by consumption_period
+      ),
+      by_day_type as (
+          select
+              'day_type' as category_type,
+              case when weekend_flag then 'Weekend' else 'Weekday' end as category_value,
+              count(*) as measurement_count,
+              round(sum(global_active_power), 2) as total_active_power_kw,
+              round(avg(global_active_power), 4) as avg_active_power_kw,
+              round(sum(global_active_power * 1000.0 / 60.0), 2) as total_energy_wh,
+              round(avg(voltage), 2) as avg_voltage,
+              round(avg(global_intensity), 2) as avg_intensity
+          from """ + L + """ ref('stg_household_power') """ + R + """
+          group by weekend_flag
+      ),
+      by_sub_meter as (
+          select
+              category_type, category_value,
+              count(*) as measurement_count,
+              cast(null as float64) as total_active_power_kw,
+              cast(null as float64) as avg_active_power_kw,
+              round(sum(energy_wh), 2) as total_energy_wh,
+              cast(null as float64) as avg_voltage,
+              cast(null as float64) as avg_intensity
+          from """ + L + """ ref('stg_household_power') """ + R + """
+          cross join unnest([
+              struct('sub_meter_channel' as category_type, 'Kitchen' as category_value, sub_metering_1 as energy_wh),
+              struct('sub_meter_channel', 'Laundry', sub_metering_2),
+              struct('sub_meter_channel', 'Climate', sub_metering_3),
+              struct('sub_meter_channel', 'Unmetered', unmetered_consumption_wh)
+          ])
+          group by category_type, category_value
+      )
+      select * from by_consumption_period
+      union all
+      select * from by_day_type
+      union all
+      select * from by_sub_meter
+      """
+      )
+      print("Wrote fct_category_distribution.sql")
+
+      # --- Run dbt ---
       result = subprocess.run(
           ["dbt", "run", "--profiles-dir", ".", "--project-dir", "."],
           capture_output=True, text=True
